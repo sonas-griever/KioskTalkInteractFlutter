@@ -298,19 +298,45 @@ class KvsViewer {
     await control?.close();
     control = null;
     _remoteControl = null;
-    await _peer?.close();
+    final peer = _peer;
     _peer = null;
+    if (peer != null) {
+      try {
+        await peer.close();
+      } catch (_) {}
+    }
     for (final track in _local?.getTracks() ?? const <MediaStreamTrack>[]) {
       await track.stop();
     }
     await _local?.dispose();
     _local = null;
+    await _releaseOutput(peer);
     holdPicture();
     _onChanged?.call();
     _blank(screenView);
     _blank(cameraView);
     _videos.clear();
     _remoteStreams.clear();
+  }
+
+  Future<void> _releaseOutput(RTCPeerConnection? peer) async {
+    try {
+      await Helper.setAndroidAudioConfiguration(AndroidAudioConfiguration(
+        manageAudioFocus: false,
+        androidAudioMode: AndroidAudioMode.normal,
+        androidAudioStreamType: AndroidAudioStreamType.music,
+        androidAudioAttributesUsageType: AndroidAudioAttributesUsageType.media,
+        androidAudioAttributesContentType: AndroidAudioAttributesContentType.music,
+      ));
+    } catch (_) {}
+    if (peer != null) {
+      try {
+        await peer.dispose();
+      } catch (_) {}
+    }
+    try {
+      await Helper.clearAndroidCommunicationDevice();
+    } catch (_) {}
   }
 
   Future<void> _freshViews() async {

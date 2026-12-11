@@ -37,6 +37,8 @@ class TalkController extends ChangeNotifier {
   String machineCode = '';
   String machineName = '';
   final List<WaitingCall> waiting = [];
+  final Map<String, WaitingCall> _keptRings = {};
+  final Map<String, int> _keptSince = {};
   int unseenMissed = 0;
   var _seenAt = 0;
   bool muted = false;
@@ -59,6 +61,9 @@ class TalkController extends ChangeNotifier {
   Timer? _credential;
   var _closedMerchant = '';
   final Set<String> _taken = {};
+  final Set<String> _ignored = {};
+  final Set<String> _answeredElsewhere = {};
+  final Set<String> _closedMerchants = {};
 
   String get peerLabel => machineName.isEmpty ? machineCode : '$machineName（$machineCode）';
   bool get previewing => _previewing;
@@ -70,6 +75,7 @@ class TalkController extends ChangeNotifier {
     return '';
   }
   bool get hasWaiting => waiting.isNotEmpty;
+  WaitingCall? keptRing(String machineCode) => _keptRings[machineCode];
   bool get _busy => phase == CallPhase.dialing || phase == CallPhase.connecting || phase == CallPhase.inCall;
 
   Future<void> restore() async {
@@ -78,6 +84,7 @@ class TalkController extends ChangeNotifier {
     notifyListeners();
     if (session != null) {
       await publishNativeSession(session);
+      await _pullIgnored();
       _seenAt = await readSeenAt();
       _armPresence();
       unawaited(keepAlive());
@@ -162,7 +169,31 @@ class TalkController extends ChangeNotifier {
   }
 
   Future<void> onNotice(CallNotice notice) async {
+    await _pullIgnored();
+    if (notice.event == 'ignore') {
+      await ignoreWaiting(WaitingCall(
+        merchantNo: notice.merchantNo,
+        callId: notice.callId,
+        hotelId: notice.hotelId,
+        machineCode: notice.machineCode,
+        machineName: notice.machineName,
+      ));
+      return;
+    }
     if (notice.merchantNo.isNotEmpty && notice.merchantNo == _closedMerchant && notice.event != 'incoming') return;
+    if (notice.merchantNo.isNotEmpty && _ignored.contains(notice.merchantNo)) {
+      if ((notice.event == 'dismiss' || notice.event == 'cancelled') && notice.reason == 'answered') {
+        _ignored.remove(notice.merchantNo);
+        await _someoneElseAnswered(notice);
+        return;
+      }
+      if (notice.event == 'dismiss' || notice.event == 'cancelled' || notice.event == 'ended') {
+        _ignored.remove(notice.merchantNo);
+        finishRing(notice);
+      }
+      await dismissRing(notice.callId);
+      return;
+    }
     if (notice.event == 'ring' || notice.event == 'incoming') {
       if (_taken.contains(notice.callId)) {
         await dismissRing(notice.callId);
@@ -192,6 +223,10 @@ class TalkController extends ChangeNotifier {
       return;
     }
     if (notice.event == 'accept') {
+      if (notice.merchantNo.isNotEmpty && _answeredElsewhere.contains(notice.merchantNo)) {
+        await dismissRing(notice.callId);
+        return;
+      }
       if (_busy && notice.merchantNo != merchantNo) {
         _hold(notice);
         await dismissRing(notice.callId);
@@ -201,7 +236,24 @@ class TalkController extends ChangeNotifier {
       await accept();
       return;
     }
+    if (notice.event == 'ended') {
+      finishRing(notice);
+      await IncomingRing.stop();
+      final same = notice.merchantNo.isEmpty || merchantNo.isEmpty || notice.merchantNo == merchantNo || (notice.callId.isNotEmpty && notice.callId == callId);
+      if (!same) return;
+      if (phase == CallPhase.idle || phase == CallPhase.ended) {
+        await dismissRing(notice.callId.isEmpty ? callId : notice.callId);
+        return;
+      }
+      await hangup();
+      return;
+    }
     if (notice.event == 'decline') {
+      if (await IncomingRing.declineBlocked(notice.callId)) {
+        await IncomingRing.stop();
+        return;
+      }
+      finishRing(notice);
       await IncomingRing.stop();
       if (notice.merchantNo.isNotEmpty && notice.merchantNo != merchantNo && (_busy || phase == CallPhase.incoming)) {
         _hold(notice);
@@ -225,6 +277,11 @@ class TalkController extends ChangeNotifier {
       return;
     }
     if (notice.event == 'dismiss' || notice.event == 'cancelled') {
+      if (notice.reason == 'answered') {
+        await _someoneElseAnswered(notice);
+        return;
+      }
+      finishRing(notice);
       if (_matchesWaiting(notice)) {
         notifyListeners();
         return;
@@ -233,13 +290,13 @@ class TalkController extends ChangeNotifier {
       await dismissRing(id);
       final same = notice.merchantNo.isEmpty || merchantNo.isEmpty || notice.merchantNo == merchantNo || (notice.callId.isNotEmpty && notice.callId == callId);
       if (!same || phase == CallPhase.idle) return;
-      if (notice.reason == 'answered' && phase != CallPhase.incoming) return;
       if (phase == CallPhase.incoming) {
-        await _reset(CallPhase.idle, notice.reason == 'answered' ? '這通已由其他人接聽' : '對方已取消');
+        await _reset(CallPhase.idle, '對方已取消');
         await _promoteWaiting();
         unawaited(refreshMissed());
         return;
       }
+      await media.close();
       await _reset(CallPhase.ended, '通話已結束');
       await _promoteWaiting();
       unawaited(refreshMissed());
@@ -258,18 +315,46 @@ class TalkController extends ChangeNotifier {
 
   Future<void> catchUp() async {
     if (phase != CallPhase.incoming || session == null || merchantNo.isEmpty) return;
+    final current = merchantNo;
     try {
       final page = await api.calls();
+      if (phase != CallPhase.incoming || merchantNo != current) return;
       CallLog? row;
       for (final item in page.calls) {
-        if (item.merchantNo == merchantNo) {
+        if (item.merchantNo == current) {
           row = item;
           break;
         }
       }
       if (row == null || row.status == 'ringing') return;
+      if (phase != CallPhase.incoming || merchantNo != current) return;
       await dismissRing(callId);
       await _reset(CallPhase.idle, row.status == 'answered' ? '這通已由其他人接聽' : '對方已取消');
+    } catch (_) {}
+  }
+
+  Future<void> claimAccepted() async {
+    if (_ending || _accepting) return;
+    if (phase == CallPhase.dialing || phase == CallPhase.connecting || phase == CallPhase.inCall) return;
+    try {
+      final raw = await FlutterCallkitIncoming.activeCalls();
+      if (raw is! List) return;
+      for (final item in raw) {
+        if (item is! Map) continue;
+        if (item['isAccepted'] != true) continue;
+        final notice = CallNotice.fromMap(Map<dynamic, dynamic>.from(item));
+        if (notice.merchantNo.isEmpty) continue;
+        if (notice.merchantNo == _closedMerchant) continue;
+        await onNotice(CallNotice(
+          event: 'accept',
+          callId: notice.callId,
+          merchantNo: notice.merchantNo,
+          hotelId: notice.hotelId,
+          machineCode: notice.machineCode,
+          machineName: notice.machineName,
+        ));
+        return;
+      }
     } catch (_) {}
   }
 
@@ -340,27 +425,81 @@ class TalkController extends ChangeNotifier {
     notifyListeners();
   }
 
+  var _ending = false;
+  var _accepting = false;
+
+  Future<void> answerRinging({required String merchantNo, required String hotelId, required String machineCode, required String machineName}) async {
+    if (merchantNo.isEmpty || _accepting || _ending) return;
+    if (phase != CallPhase.idle && phase != CallPhase.ended) return;
+    _ignored.remove(merchantNo);
+    _keptRings.remove(machineCode);
+    this.merchantNo = merchantNo;
+    this.hotelId = hotelId;
+    this.machineCode = machineCode;
+    this.machineName = machineName;
+    callId = '';
+    await accept();
+  }
+
+  Future<void> _someoneElseAnswered(CallNotice notice) async {
+    if (notice.merchantNo.isNotEmpty) _answeredElsewhere.add(notice.merchantNo);
+    _matchesWaiting(notice);
+    final id = notice.callId.isEmpty ? callId : notice.callId;
+    await dismissRing(id);
+    final same = notice.merchantNo.isNotEmpty && (merchantNo.isEmpty || notice.merchantNo == merchantNo);
+    if (!same) return;
+    await IncomingRing.stop();
+    await media.close();
+    if (phase == CallPhase.idle || phase == CallPhase.ended) return;
+    await _leaveLocal();
+  }
+
+  Future<void> _leaveLocal() async {
+    final ending = _ending;
+    _ending = true;
+    try {
+      await media.close();
+      await _reset(CallPhase.idle, '這通已由其他人接聽');
+    } finally {
+      if (!ending) _ending = false;
+    }
+    await _promoteWaiting();
+  }
+
   Future<void> accept() async {
-    if (phase == CallPhase.connecting || phase == CallPhase.inCall) {
+    if (_accepting || _ending) return;
+    if (phase == CallPhase.connecting || phase == CallPhase.inCall) return;
+    if (merchantNo.isEmpty || _answeredElsewhere.contains(merchantNo)) {
       await dismissRing(callId);
       return;
     }
-    if (merchantNo.isEmpty) return;
+    _accepting = true;
     final id = callId;
-    _taken.add(id);
-    media.holdPicture();
-    phase = CallPhase.connecting;
-    message = '';
-    notifyListeners();
-    await dismissRing(id);
-    unawaited(_dismissLateRing(id));
     try {
-      final result = await api.answer(merchantNo);
-      _remember(result.notice);
-      await _open(result.viewer);
-    } on ApiException catch (error) {
-      if (id.isNotEmpty) await FlutterCallkitIncoming.endCall(id);
-      await _fail(error);
+      await dismissRing(id);
+      if (_ending || _answeredElsewhere.contains(merchantNo)) return;
+      if (phase == CallPhase.connecting || phase == CallPhase.inCall) return;
+      _taken.add(id);
+      media.holdPicture();
+      phase = CallPhase.connecting;
+      message = '';
+      notifyListeners();
+      unawaited(_dismissLateRing(id));
+      try {
+        final result = await api.answer(merchantNo);
+        if (_ending || phase != CallPhase.connecting || _answeredElsewhere.contains(merchantNo)) {
+          await media.close();
+          if (phase == CallPhase.connecting) await _reset(CallPhase.idle, '這通已由其他人接聽');
+          return;
+        }
+        _remember(result.notice);
+        await _open(result.viewer);
+      } on ApiException catch (error) {
+        if (id.isNotEmpty) await FlutterCallkitIncoming.endCall(id);
+        await _fail(error);
+      }
+    } finally {
+      _accepting = false;
     }
   }
 
@@ -372,8 +511,9 @@ class TalkController extends ChangeNotifier {
   }
 
   Future<void> decline() async {
+    await _pullIgnored();
     final current = merchantNo;
-    if (current.isEmpty) return;
+    if (current.isEmpty || _ignored.contains(current) || (callId.isNotEmpty && _ignored.contains(callId))) return;
     _closedMerchant = current;
     try {
       await api.reject(current);
@@ -384,9 +524,12 @@ class TalkController extends ChangeNotifier {
   }
 
   Future<void> hangup({String message = ''}) async {
+    if (_ending) return;
+    _ending = true;
     final current = merchantNo;
     _closedMerchant = current;
     _wait?.cancel();
+    await IncomingRing.stop();
     if (current.isNotEmpty) {
       try {
         await api.hangup(current);
@@ -395,6 +538,7 @@ class TalkController extends ChangeNotifier {
     if (callId.isNotEmpty) await FlutterCallkitIncoming.endCall(callId);
     await media.close();
     await _reset(CallPhase.ended, message);
+    _ending = false;
     await _promoteWaiting();
     unawaited(refreshMissed());
   }
@@ -408,6 +552,86 @@ class TalkController extends ChangeNotifier {
       await api.reject(item.merchantNo);
     } catch (_) {}
     await dismissRing(item.callId);
+  }
+
+  Future<void> _pullIgnored() async {
+    for (final merchant in await IncomingRing.takeIgnored()) {
+      if (merchant.isNotEmpty) _ignored.add(merchant);
+    }
+  }
+
+  Future<void> ignoreCurrent() async {
+    if (phase != CallPhase.incoming || merchantNo.isEmpty) return;
+    await ignoreWaiting(WaitingCall(merchantNo: merchantNo, callId: callId, hotelId: hotelId, machineCode: machineCode, machineName: machineName));
+  }
+
+  Future<void> ignoreWaiting(WaitingCall item) async {
+    if (item.merchantNo.isNotEmpty) _ignored.add(item.merchantNo);
+    if (item.machineCode.isNotEmpty && item.merchantNo.isNotEmpty) {
+      _keptRings[item.machineCode] = item;
+      _keptSince[item.machineCode] = DateTime.now().millisecondsSinceEpoch;
+    }
+    final current = phase == CallPhase.incoming && item.merchantNo.isNotEmpty && item.merchantNo == merchantNo;
+    waiting.removeWhere((call) => call.merchantNo == item.merchantNo);
+    if (current) {
+      await IncomingRing.stop();
+      await dismissRing(item.callId.isNotEmpty ? item.callId : callId);
+      await _reset(CallPhase.idle, '');
+      await _promoteWaiting();
+      return;
+    }
+    notifyListeners();
+    await dismissRing(item.callId);
+  }
+
+  void dropKeptRing(String machineCode) {
+    _keptSince.remove(machineCode);
+    final kept = _keptRings.remove(machineCode);
+    if (kept == null) return;
+    if (kept.merchantNo.isNotEmpty) _closedMerchants.add(kept.merchantNo);
+    notifyListeners();
+    if (kept.callId.isNotEmpty) unawaited(dismissRing(kept.callId));
+  }
+
+  bool ringClosed(String merchantNo) => merchantNo.isNotEmpty && _closedMerchants.contains(merchantNo);
+
+  void finishRing(CallNotice notice) {
+    var changed = false;
+    if (notice.merchantNo.isNotEmpty && _closedMerchants.add(notice.merchantNo)) changed = true;
+    final before = _keptRings.length;
+    _keptRings.removeWhere((machine, call) {
+      final match = (notice.merchantNo.isNotEmpty && call.merchantNo == notice.merchantNo) || (notice.callId.isNotEmpty && call.callId == notice.callId);
+      if (match) _keptSince.remove(machine);
+      return match;
+    });
+    if (_keptRings.length != before) changed = true;
+    if (changed) notifyListeners();
+  }
+
+  void reconcileKept({required Set<String> ringing, required Set<String> finished}) {
+    final now = DateTime.now().millisecondsSinceEpoch;
+    var changed = false;
+    _keptRings.removeWhere((machine, call) {
+      if (ringing.contains(call.merchantNo)) return false;
+      final ended = finished.contains(call.merchantNo);
+      final since = _keptSince[machine] ?? 0;
+      if (!ended && since > 0 && now - since < 8000) return false;
+      _keptSince.remove(machine);
+      if (call.merchantNo.isNotEmpty) _closedMerchants.add(call.merchantNo);
+      changed = true;
+      return true;
+    });
+    final staleIncoming = phase == CallPhase.incoming && merchantNo.isNotEmpty && finished.contains(merchantNo) && !ringing.contains(merchantNo);
+    if (changed) notifyListeners();
+    if (staleIncoming) unawaited(_clearStaleIncoming());
+  }
+
+  Future<void> _clearStaleIncoming() async {
+    if (phase != CallPhase.incoming) return;
+    final id = callId;
+    await IncomingRing.stop();
+    if (id.isNotEmpty) await dismissRing(id);
+    if (phase == CallPhase.incoming) await _reset(CallPhase.idle, '');
   }
 
   Future<void> refreshMissed() async {
@@ -529,8 +753,16 @@ class TalkController extends ChangeNotifier {
   }
 
   Future<void> _open(ViewerTicket ticket) async {
+    final current = merchantNo;
     await media.connect(ticket, _onMedia);
+    if (_answeredElsewhere.contains(current) || phase == CallPhase.idle || phase == CallPhase.ended) {
+      await media.close();
+      return;
+    }
     if (callId.isNotEmpty) await FlutterCallkitIncoming.setCallConnected(callId);
+    try {
+      await _lock.invokeMethod<void>('clearCallkitOngoing');
+    } catch (_) {}
     phase = CallPhase.inCall;
     _armCredential();
     muted = false;

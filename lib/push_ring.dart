@@ -24,6 +24,16 @@ void closeRing(String callId) {
   if (callId.isNotEmpty) _closedRings.add(callId);
 }
 
+Future<void> showShadeIncoming(CallNotice notice) {
+  return _postIncoming(notice, ring: false);
+}
+
+Future<void> hideShadeIncoming(String callId) async {
+  if (callId.isEmpty) return;
+  _shownRings.remove(callId);
+  await FlutterCallkitIncoming.hideCallkitIncoming(CallKitParams(id: callId));
+}
+
 Future<void> dismissRing(String callId) async {
   closeRing(callId);
   await IncomingRing.stop();
@@ -59,6 +69,7 @@ Future<void> startPush({required PushHandler onNotice, required TokenHandler onT
     final notice = _fill(CallNotice.fromMap(body));
     if (event.event == Event.actionCallAccept) {
       closeRing(notice.callId);
+      await IncomingRing.stop();
       await onNotice(CallNotice(
         event: 'accept',
         callId: notice.callId,
@@ -67,9 +78,40 @@ Future<void> startPush({required PushHandler onNotice, required TokenHandler onT
         machineCode: notice.machineCode,
         machineName: notice.machineName,
       ));
-    } else if (event.event == Event.actionCallDecline || event.event == Event.actionCallTimeout) {
+    } else if (event.event == Event.actionCallEnded) {
+      await IncomingRing.stop();
+      await onNotice(CallNotice(
+        event: 'ended',
+        callId: notice.callId,
+        merchantNo: notice.merchantNo,
+        hotelId: notice.hotelId,
+        machineCode: notice.machineCode,
+        machineName: notice.machineName,
+      ));
+    } else if (event.event == Event.actionCallDecline) {
       await onNotice(CallNotice(
         event: 'decline',
+        callId: notice.callId,
+        merchantNo: notice.merchantNo,
+        hotelId: notice.hotelId,
+        machineCode: notice.machineCode,
+        machineName: notice.machineName,
+      ));
+    } else if (event.event == Event.actionCallTimeout) {
+      await IncomingRing.stop();
+      await onNotice(CallNotice(
+        event: 'dismiss',
+        reason: 'ended',
+        callId: notice.callId,
+        merchantNo: notice.merchantNo,
+        hotelId: notice.hotelId,
+        machineCode: notice.machineCode,
+        machineName: notice.machineName,
+      ));
+    } else if (event.event == Event.actionCallCustom) {
+      await IncomingRing.stop();
+      await onNotice(CallNotice(
+        event: 'ignore',
         callId: notice.callId,
         merchantNo: notice.merchantNo,
         hotelId: notice.hotelId,
@@ -124,6 +166,40 @@ Future<void> _showFromRemote(RemoteMessage message) async {
   await showIncoming(message.data);
 }
 
+Future<void> _postIncoming(CallNotice notice, {required bool ring}) async {
+  if (notice.callId.isEmpty || _closedRings.contains(notice.callId) || _shownRings.contains(notice.callId)) return;
+  _latestIncoming = notice;
+  _shownRings.add(notice.callId);
+  final hotel = await _hotelName(notice.hotelId);
+  final caller = hotel.isEmpty ? notice.label : (notice.label.isEmpty ? hotel : '$hotel　${notice.label}');
+  await IncomingRing.prepare();
+  await FlutterCallkitIncoming.showCallkitIncoming(CallKitParams(
+    id: notice.callId,
+    nameCaller: caller,
+    appName: '櫃台通話',
+    handle: notice.merchantNo,
+    type: 1,
+    duration: 30000,
+    textAccept: '接聽',
+    textDecline: '拒接',
+    extra: <String, dynamic>{
+      'event': 'incoming',
+      'callId': notice.callId,
+      'merchantNo': notice.merchantNo,
+      'hotelId': notice.hotelId,
+      'machineCode': notice.machineCode,
+      'machineName': notice.machineName,
+    },
+    android: const AndroidParams(
+      isCustomNotification: true,
+      isShowFullLockedScreen: true,
+      isImportant: true,
+      ringtonePath: 'silent',
+    ),
+  ));
+  if (ring) await IncomingRing.start(tone: true);
+}
+
 Future<String> _hotelName(String hotelId) async {
   if (hotelId.isEmpty) return '';
   try {
@@ -139,36 +215,7 @@ Future<void> showIncoming(Map<String, dynamic> data) async {
   final notice = CallNotice.fromMap(data);
   if (notice.callId.isEmpty) return;
   if (notice.event == 'incoming') {
-    _latestIncoming = notice;
-    if (_closedRings.contains(notice.callId) || _shownRings.contains(notice.callId)) return;
-    _shownRings.add(notice.callId);
-    final hotel = await _hotelName(notice.hotelId);
-    final caller = hotel.isEmpty ? notice.label : (notice.label.isEmpty ? hotel : '$hotel　${notice.label}');
-    await FlutterCallkitIncoming.showCallkitIncoming(CallKitParams(
-      id: notice.callId,
-      nameCaller: caller,
-      appName: '櫃台通話',
-      handle: notice.merchantNo,
-      type: 1,
-      duration: 30000,
-      textAccept: '接聽',
-      textDecline: '拒接',
-      extra: <String, dynamic>{
-        'event': 'incoming',
-        'callId': notice.callId,
-        'merchantNo': notice.merchantNo,
-        'hotelId': notice.hotelId,
-        'machineCode': notice.machineCode,
-        'machineName': notice.machineName,
-      },
-      android: const AndroidParams(
-        isCustomNotification: true,
-        isShowFullLockedScreen: true,
-        isImportant: true,
-        ringtonePath: 'silent',
-      ),
-    ));
-    await IncomingRing.start(tone: true);
+    await _postIncoming(notice, ring: true);
     return;
   }
   if (notice.event == 'dismiss' || notice.event == 'rejected' || notice.event == 'cancelled') {

@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_webrtc/flutter_webrtc.dart';
@@ -11,6 +13,9 @@ import 'talk_controller.dart';
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
   final talk = TalkController();
+  const MethodChannel('kiosk_talk/lock').setMethodCallHandler((call) async {
+    if (call.method == 'hangup') await talk.hangup();
+  });
   await talk.restore();
   await startPush(onNotice: talk.onNotice, onToken: talk.onDeviceToken);
   runApp(TalkApp(talk: talk));
@@ -75,6 +80,11 @@ class _TalkShellState extends State<TalkShell> with WidgetsBindingObserver {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
     widget.talk.addListener(_onTalk);
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      _syncCallRoute();
+      widget.talk.claimAccepted();
+    });
   }
 
   @override
@@ -86,26 +96,60 @@ class _TalkShellState extends State<TalkShell> with WidgetsBindingObserver {
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.paused || state == AppLifecycleState.hidden) {
+      _showIncomingInShade();
+      return;
+    }
     if (state == AppLifecycleState.resumed) {
+      if (widget.talk.phase == CallPhase.incoming && widget.talk.callId.isNotEmpty) {
+        hideShadeIncoming(widget.talk.callId);
+      }
+      widget.talk.claimAccepted();
+      _syncCallRoute();
       widget.talk.catchUp();
       widget.talk.keepAlive();
       widget.talk.refreshMissed();
     }
   }
 
+  void _showIncomingInShade() {
+    final talk = widget.talk;
+    if (talk.phase != CallPhase.incoming || talk.callId.isEmpty) return;
+    showShadeIncoming(CallNotice(
+      event: 'incoming',
+      callId: talk.callId,
+      merchantNo: talk.merchantNo,
+      hotelId: talk.hotelId,
+      machineCode: talk.machineCode,
+      machineName: talk.machineName,
+    ));
+  }
+
   void _onTalk() {
+    _syncCallRoute();
+  }
+
+  void _syncCallRoute() {
     final phase = widget.talk.phase;
     final open = phase == CallPhase.dialing || phase == CallPhase.connecting || phase == CallPhase.inCall;
     const MethodChannel('kiosk_talk/lock').invokeMethod<void>('callVisible', {'visible': open});
+    final navigator = TalkShell.navigatorKey.currentState;
     if (open && !_callOpen) {
+      if (navigator == null) {
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (mounted) _syncCallRoute();
+        });
+        return;
+      }
       _callOpen = true;
-      TalkShell.navigatorKey.currentState?.push(MaterialPageRoute<void>(builder: (_) => CallPage(talk: widget.talk))).whenComplete(() {
+      navigator.push(MaterialPageRoute<void>(builder: (_) => CallPage(talk: widget.talk))).whenComplete(() {
         _callOpen = false;
+        if (mounted) _syncCallRoute();
       });
     }
-    if (!open && _callOpen) {
+    if (!open && _callOpen && navigator != null && navigator.canPop()) {
       _callOpen = false;
-      TalkShell.navigatorKey.currentState?.pop();
+      navigator.pop();
     }
   }
 
@@ -176,6 +220,7 @@ class _TalkShellState extends State<TalkShell> with WidgetsBindingObserver {
     const ink = Color(0xFF1C1914);
     const accent = Color(0xFF5C574E);
     final rejectStyle = OutlinedButton.styleFrom(foregroundColor: ink, backgroundColor: const Color(0xFFEFEAE0), side: const BorderSide(color: Color(0xFFCFC6B6)));
+    final ignoreStyle = FilledButton.styleFrom(backgroundColor: const Color(0xFF2A2622), foregroundColor: Colors.white);
     final answerStyle = FilledButton.styleFrom(backgroundColor: const Color(0xFFC9974A), foregroundColor: const Color(0xFF2A1C0C));
     return Material(
       color: const Color(0xFFF7F4EE),
@@ -202,9 +247,11 @@ class _TalkShellState extends State<TalkShell> with WidgetsBindingObserver {
             if (talk.phase == CallPhase.incoming) ...[
               Row(
                 children: [
-                  Expanded(child: OutlinedButton(onPressed: talk.decline, style: rejectStyle, child: const Text('拒接'))),
-                  const SizedBox(width: 12),
-                  Expanded(child: FilledButton(onPressed: talk.accept, style: answerStyle, child: const Text('接聽'))),
+                  Expanded(child: OutlinedButton.icon(onPressed: talk.decline, style: rejectStyle, icon: const Icon(Icons.call_end, size: 18), label: const Text('拒接'))),
+                  const SizedBox(width: 8),
+                  Expanded(child: FilledButton.icon(onPressed: talk.ignoreCurrent, style: ignoreStyle, icon: const Icon(Icons.notifications_off, size: 18), label: const Text('忽略'))),
+                  const SizedBox(width: 8),
+                  Expanded(child: FilledButton.icon(onPressed: talk.accept, style: answerStyle, icon: const Icon(Icons.call, size: 18), label: const Text('接聽'))),
                 ],
               ),
             ],
@@ -213,7 +260,14 @@ class _TalkShellState extends State<TalkShell> with WidgetsBindingObserver {
               Text(_incomingPlace(talk, item.hotelId, item.label), style: const TextStyle(color: accent, fontSize: 16)),
               const SizedBox(height: 4),
               const Text('另一通來電。要接這通，請先處理目前這通', style: TextStyle(color: accent, fontSize: 14)),
-              Align(alignment: Alignment.centerRight, child: OutlinedButton(onPressed: () => talk.rejectWaiting(item), style: rejectStyle, child: const Text('拒接'))),
+              Row(
+                mainAxisAlignment: MainAxisAlignment.end,
+                children: [
+                  OutlinedButton.icon(onPressed: () => talk.rejectWaiting(item), style: rejectStyle, icon: const Icon(Icons.call_end, size: 18), label: const Text('拒接')),
+                  const SizedBox(width: 8),
+                  FilledButton.icon(onPressed: () => talk.ignoreWaiting(item), style: ignoreStyle, icon: const Icon(Icons.notifications_off, size: 18), label: const Text('忽略')),
+                ],
+              ),
             ],
           ],
         ),
@@ -322,6 +376,13 @@ class DeskPage extends StatefulWidget {
   State<DeskPage> createState() => _DeskPageState();
 }
 
+class _OpenCall {
+  const _OpenCall({required this.merchantNo, required this.status});
+
+  final String merchantNo;
+  final String status;
+}
+
 class _DeskPageState extends State<DeskPage> {
   static const _ink = Color(0xFF1C1915);
   static const _card = Color(0xFF2A2622);
@@ -332,19 +393,73 @@ class _DeskPageState extends State<DeskPage> {
   String? _hotelId;
   List<Machine>? _machines;
   Map<String, bool> _links = const {};
+  Map<String, _OpenCall> _openCalls = const {};
   var _linksReady = false;
+  var _callsReady = false;
   var _error = '';
   var _loadToken = 0;
+  var _readingCalls = false;
+  var _hanging = '';
+  Timer? _callsTimer;
 
   @override
   void initState() {
     super.initState();
+    _callsTimer = Timer.periodic(const Duration(seconds: 4), (_) => _refreshOpenCalls());
     final hotels = widget.session.hotels;
     final requested = widget.initialHotelId;
     if (requested != null && hotels.any((hotel) => hotel.id == requested)) {
       _load(requested);
     } else if (hotels.isNotEmpty) {
       _load(hotels.first.id);
+    }
+  }
+
+  @override
+  void dispose() {
+    _callsTimer?.cancel();
+    super.dispose();
+  }
+
+  Future<({Map<String, _OpenCall> open, Set<String> ringing, Set<String> finished})> _openCallsFor(String hotelId) async {
+    final page = await widget.talk.api.calls();
+    final open = <String, _OpenCall>{};
+    final ringing = <String>{};
+    final finished = <String>{};
+    final seen = <String>{};
+    for (final item in page.calls) {
+      if (item.hotelId != hotelId || item.machineCode.isEmpty || item.merchantNo.isEmpty || !seen.add(item.machineCode)) continue;
+      final age = item.createdAt > 0 ? DateTime.now().millisecondsSinceEpoch - item.createdAt : 0;
+      if (item.status == 'ringing' && (item.createdAt <= 0 || age <= 45000)) {
+        ringing.add(item.merchantNo);
+        open[item.machineCode] = _OpenCall(merchantNo: item.merchantNo, status: item.status);
+      } else if (item.status == 'ringing') {
+        finished.add(item.merchantNo);
+      } else if (item.status == 'answered') {
+        finished.add(item.merchantNo);
+        open[item.machineCode] = _OpenCall(merchantNo: item.merchantNo, status: item.status);
+      } else {
+        finished.add(item.merchantNo);
+      }
+    }
+    return (open: open, ringing: ringing, finished: finished);
+  }
+
+  Future<void> _refreshOpenCalls() async {
+    final hotelId = _hotelId;
+    if (_readingCalls || hotelId == null || _machines == null) return;
+    _readingCalls = true;
+    try {
+      final listed = await _openCallsFor(hotelId);
+      if (!mounted || _hotelId != hotelId) return;
+      setState(() {
+        _openCalls = listed.open;
+        _callsReady = true;
+      });
+      widget.talk.reconcileKept(ringing: listed.ringing, finished: listed.finished);
+    } catch (_) {
+    } finally {
+      _readingCalls = false;
     }
   }
 
@@ -374,7 +489,9 @@ class _DeskPageState extends State<DeskPage> {
       _hotelId = hotelId;
       _machines = null;
       _links = const {};
+      _openCalls = const {};
       _linksReady = false;
+      _callsReady = false;
       _error = '';
     });
     try {
@@ -390,18 +507,31 @@ class _DeskPageState extends State<DeskPage> {
         final id = order[index];
         final listed = await widget.talk.api.machines(id);
         if (!mounted || token != _loadToken) return;
-        final status = listed.isEmpty
-            ? (links: const <String, bool>{}, registered: const <String>{})
-            : await widget.talk.api.machineLinks(id, listed.map((item) => item.code).toList());
+        final linksFuture = listed.isEmpty
+            ? Future.value((links: const <String, bool>{}, registered: const <String>{}))
+            : widget.talk.api.machineLinks(id, listed.map((item) => item.code).toList());
+        final callsFuture = _openCallsFor(id);
+        final status = await linksFuture;
         if (!mounted || token != _loadToken) return;
         final machines = listed.where((item) => status.registered.contains(item.code)).toList();
         if (machines.isEmpty && index < order.length - 1) continue;
+        var open = <String, _OpenCall>{};
+        var callsReady = false;
+        try {
+          final calls = await callsFuture;
+          open = calls.open;
+          callsReady = true;
+          widget.talk.reconcileKept(ringing: calls.ringing, finished: calls.finished);
+        } catch (_) {}
+        if (!mounted || token != _loadToken) return;
         if (machines.isNotEmpty) widget.onHotelChanged(id);
         setState(() {
           _hotelId = id;
           _machines = machines;
           _links = status.links;
+          _openCalls = open;
           _linksReady = true;
+          _callsReady = callsReady;
         });
         return;
       }
@@ -505,13 +635,92 @@ class _DeskPageState extends State<DeskPage> {
 
   String? _callLabel(Machine machine) {
     final talk = widget.talk;
-    if (talk.hotelId != _hotelId || talk.machineCode != machine.code) return null;
-    return switch (talk.phase) {
-      CallPhase.dialing => '撥號中',
-      CallPhase.connecting || CallPhase.inCall => '通話中',
-      CallPhase.incoming => '來電',
-      _ => null,
-    };
+    if (talk.hotelId == _hotelId && talk.machineCode == machine.code) {
+      final own = switch (talk.phase) {
+        CallPhase.dialing => '撥號中',
+        CallPhase.connecting || CallPhase.inCall => '通話中',
+        CallPhase.incoming => '來電',
+        _ => null,
+      };
+      if (own != null) return own;
+    }
+    final open = _openCalls[machine.code];
+    if (open != null && !(open.status == 'ringing' && widget.talk.ringClosed(open.merchantNo))) {
+      return switch (open.status) {
+        'answered' => '通話中',
+        'ringing' => '來電',
+        _ => null,
+      };
+    }
+    final kept = widget.talk.keptRing(machine.code);
+    if (kept != null && (kept.hotelId.isEmpty || kept.hotelId == _hotelId)) return '來電';
+    return null;
+  }
+
+  bool _ownCall(Machine machine) {
+    final talk = widget.talk;
+    if (talk.hotelId != _hotelId || talk.machineCode != machine.code) return false;
+    return talk.phase == CallPhase.dialing || talk.phase == CallPhase.connecting || talk.phase == CallPhase.inCall || talk.phase == CallPhase.incoming;
+  }
+
+  Future<void> _forceHangup(Machine machine) async {
+    final busy = _openCalls[machine.code];
+    if (busy == null || busy.status != 'answered' || busy.merchantNo.isEmpty || _hanging.isNotEmpty) return;
+    final name = machine.name.isEmpty ? machine.code : machine.name;
+    final yes = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('掛斷通話'),
+        content: Text('$name 正在通話，要掛斷嗎？'),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(context, false), child: const Text('取消')),
+          TextButton(onPressed: () => Navigator.pop(context, true), child: const Text('掛斷')),
+        ],
+      ),
+    );
+    if (yes != true || !mounted) return;
+    setState(() => _hanging = machine.code);
+    try {
+      await widget.talk.api.hangup(busy.merchantNo);
+      if (!mounted) return;
+      setState(() => _openCalls = Map<String, _OpenCall>.from(_openCalls)..remove(machine.code));
+      _refreshOpenCalls();
+    } on ApiException catch (error) {
+      if (!mounted) return;
+      setState(() => _error = error.message);
+    } finally {
+      if (mounted) setState(() => _hanging = '');
+    }
+  }
+
+  Future<void> _hangupRinging(Machine machine, String merchantNo) async {
+    if (merchantNo.isEmpty || _hanging.isNotEmpty) return;
+    final name = machine.name.isEmpty ? machine.code : machine.name;
+    final yes = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('掛斷來電'),
+        content: Text('$name 正在來電，要掛斷嗎？'),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(context, false), child: const Text('取消')),
+          TextButton(onPressed: () => Navigator.pop(context, true), child: const Text('掛斷')),
+        ],
+      ),
+    );
+    if (yes != true || !mounted) return;
+    setState(() => _hanging = machine.code);
+    try {
+      await widget.talk.api.reject(merchantNo);
+      if (!mounted) return;
+      widget.talk.dropKeptRing(machine.code);
+      setState(() => _openCalls = Map<String, _OpenCall>.from(_openCalls)..remove(machine.code));
+      _refreshOpenCalls();
+    } on ApiException catch (error) {
+      if (!mounted) return;
+      setState(() => _error = error.message);
+    } finally {
+      if (mounted) setState(() => _hanging = '');
+    }
   }
 
   Widget _machineCard(Machine machine, {required bool large}) {
@@ -519,7 +728,14 @@ class _DeskPageState extends State<DeskPage> {
     final callLabel = _callLabel(machine);
     final incoming = callLabel == '來電';
     final idle = widget.talk.phase == CallPhase.idle || widget.talk.phase == CallPhase.ended;
-    final ready = _linksReady && online == true && idle && callLabel == null;
+    final ready = _linksReady && _callsReady && online == true && idle && callLabel == null;
+    final remoteBusy = callLabel == '通話中' && !_ownCall(machine);
+    final ringing = _openCalls[machine.code];
+    final kept = widget.talk.keptRing(machine.code);
+    final answerMerchant = ringing != null && ringing.status == 'ringing' && ringing.merchantNo.isNotEmpty
+        ? ringing.merchantNo
+        : (kept != null && (kept.hotelId.isEmpty || kept.hotelId == _hotelId) ? kept.merchantNo : '');
+    final canAnswer = incoming && idle && answerMerchant.isNotEmpty;
     final hotel = _hotel;
     return DecoratedBox(
       decoration: BoxDecoration(
@@ -539,16 +755,38 @@ class _DeskPageState extends State<DeskPage> {
             const Spacer(),
             SizedBox(
               width: double.infinity,
-              child: large
-                  ? FilledButton.icon(
-                      onPressed: ready && hotel != null ? () => widget.talk.callMachine(hotel, machine) : null,
-                      icon: const Icon(Icons.call),
-                      label: const Text('撥打'),
+              child: canAnswer
+                  ? Row(
+                      children: [
+                        Expanded(child: _ringHangupButton(machine, answerMerchant, large)),
+                        const SizedBox(width: 8),
+                        Expanded(child: _ringAnswerButton(machine, answerMerchant, large)),
+                      ],
                     )
-                  : IconButton.filled(
-                      onPressed: ready && hotel != null ? () => widget.talk.callMachine(hotel, machine) : null,
-                      icon: const Icon(Icons.call),
-                    ),
+                  : remoteBusy
+                  ? (large
+                      ? FilledButton.icon(
+                          style: FilledButton.styleFrom(backgroundColor: const Color(0xFF8C3A3A), foregroundColor: Colors.white),
+                          onPressed: _hanging.isEmpty ? () => _forceHangup(machine) : null,
+                          icon: const Icon(Icons.call_end),
+                          label: Text(_hanging == machine.code ? '掛斷中…' : '掛斷'),
+                        )
+                      : IconButton.filled(
+                          style: IconButton.styleFrom(backgroundColor: const Color(0xFF8C3A3A), foregroundColor: Colors.white),
+                          tooltip: '掛斷',
+                          onPressed: _hanging.isEmpty ? () => _forceHangup(machine) : null,
+                          icon: const Icon(Icons.call_end),
+                        ))
+                  : (large
+                      ? FilledButton.icon(
+                          onPressed: ready && hotel != null ? () => widget.talk.callMachine(hotel, machine) : null,
+                          icon: const Icon(Icons.call),
+                          label: const Text('撥打'),
+                        )
+                      : IconButton.filled(
+                          onPressed: ready && hotel != null ? () => widget.talk.callMachine(hotel, machine) : null,
+                          icon: const Icon(Icons.call),
+                        )),
             ),
           ],
         ),
@@ -556,10 +794,48 @@ class _DeskPageState extends State<DeskPage> {
     );
   }
 
+  Widget _ringHangupButton(Machine machine, String merchantNo, bool large) {
+    final busy = _hanging == machine.code;
+    final onPressed = _hanging.isEmpty ? () => _hangupRinging(machine, merchantNo) : null;
+    const background = Color(0xFF8C3A3A);
+    if (!large) {
+      return FilledButton(
+        style: FilledButton.styleFrom(backgroundColor: background, foregroundColor: Colors.white),
+        onPressed: onPressed,
+        child: const Icon(Icons.call_end),
+      );
+    }
+    return FilledButton.icon(
+      style: FilledButton.styleFrom(backgroundColor: background, foregroundColor: Colors.white),
+      onPressed: onPressed,
+      icon: const Icon(Icons.call_end),
+      label: Text(busy ? '掛斷中…' : '掛斷'),
+    );
+  }
+
+  Widget _ringAnswerButton(Machine machine, String merchantNo, bool large) {
+    final onPressed = () => widget.talk.answerRinging(merchantNo: merchantNo, hotelId: _hotelId ?? '', machineCode: machine.code, machineName: machine.name);
+    const background = Color(0xFFC9974A);
+    const foreground = Color(0xFF2A1C0C);
+    if (!large) {
+      return FilledButton(
+        style: FilledButton.styleFrom(backgroundColor: background, foregroundColor: foreground),
+        onPressed: onPressed,
+        child: const Icon(Icons.call),
+      );
+    }
+    return FilledButton.icon(
+      style: FilledButton.styleFrom(backgroundColor: background, foregroundColor: foreground),
+      onPressed: onPressed,
+      icon: const Icon(Icons.call),
+      label: const Text('接聽'),
+    );
+  }
+
   Widget _status(bool? online, String? callLabel) {
     final incoming = callLabel == '來電';
     final color = incoming ? const Color(0xFF1C1914) : (callLabel != null || online == true ? _gold : _muted);
-    final text = callLabel ?? (online == null ? '確認中' : (online ? '線上' : '未連線'));
+    final text = callLabel ?? (!_callsReady || online == null ? '確認中' : (online ? '線上' : '未連線'));
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
       decoration: BoxDecoration(color: incoming ? const Color(0xFFEFEAE0) : _ink, borderRadius: BorderRadius.circular(20)),
@@ -1049,36 +1325,43 @@ class CallPage extends StatelessWidget {
     return Material(
       color: const Color(0xFFF7F4EE),
       shape: const Border(top: BorderSide(color: Color(0xFFE4DCCB))),
-      child: ConstrainedBox(
-        constraints: const BoxConstraints(maxHeight: 220),
-        child: ListView(
-          shrinkWrap: true,
-          children: [
-            for (final item in talk.waiting)
-              Padding(
-                padding: const EdgeInsets.fromLTRB(16, 12, 16, 12),
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: [
-                    const Text('另一通來電', style: TextStyle(color: Color(0xFF1C1914), fontSize: 18, fontWeight: FontWeight.w700)),
-                    const SizedBox(height: 4),
-                    Text(_place(item.hotelId, item.label), style: const TextStyle(color: Color(0xFF5C574E), fontSize: 16)),
-                    const SizedBox(height: 4),
-                    const Text('要接這通，請先掛斷目前的通話', style: TextStyle(color: Color(0xFF5C574E), fontSize: 14)),
-                    Align(
-                      alignment: Alignment.centerRight,
-                      child: OutlinedButton(
-                        onPressed: () => talk.rejectWaiting(item),
-                        style: OutlinedButton.styleFrom(foregroundColor: const Color(0xFF1C1914), backgroundColor: const Color(0xFFEFEAE0), side: const BorderSide(color: Color(0xFFCFC6B6))),
-                        child: const Text('拒接'),
-                      ),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          for (final item in talk.waiting)
+            Padding(
+              padding: const EdgeInsets.fromLTRB(12, 4, 4, 4),
+              child: Row(
+                children: [
+                  Expanded(
+                    child: Text(
+                      '來電　${_place(item.hotelId, item.label)}',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(color: Color(0xFF1C1914), fontSize: 14, fontWeight: FontWeight.w600),
                     ),
-                  ],
-                ),
+                  ),
+                  TextButton.icon(
+                    onPressed: () => talk.rejectWaiting(item),
+                    style: TextButton.styleFrom(foregroundColor: const Color(0xFF8C3A3A), visualDensity: VisualDensity.compact, padding: const EdgeInsets.symmetric(horizontal: 8)),
+                    icon: const Icon(Icons.call_end, size: 16),
+                    label: const Text('拒接'),
+                  ),
+                  FilledButton.icon(
+                    onPressed: () => talk.ignoreWaiting(item),
+                    style: FilledButton.styleFrom(
+                      foregroundColor: Colors.white,
+                      backgroundColor: const Color(0xFF2A2622),
+                      visualDensity: VisualDensity.compact,
+                      padding: const EdgeInsets.symmetric(horizontal: 12),
+                    ),
+                    icon: const Icon(Icons.notifications_off, size: 16),
+                    label: const Text('忽略'),
+                  ),
+                ],
               ),
-          ],
-        ),
+            ),
+        ],
       ),
     );
   }
@@ -1237,6 +1520,7 @@ class CallPage extends StatelessWidget {
         mainAxisAlignment: MainAxisAlignment.spaceEvenly,
         children: [
           _roundAction(icon: Icons.call_end, tip: '拒接', onPressed: talk.decline, background: const Color(0xFF8C3A3A)),
+          _roundAction(icon: Icons.notifications_off, tip: '忽略', onPressed: talk.ignoreCurrent, background: const Color(0xFF5C6B7A)),
           _roundAction(icon: Icons.call, tip: '接聽', onPressed: talk.accept, background: const Color(0xFFC9974A), foreground: const Color(0xFF2A1C0C)),
         ],
       );

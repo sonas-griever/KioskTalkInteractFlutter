@@ -3,9 +3,11 @@ package com.sonas.kiosktalk.kiosk_talk
 import android.content.ContentProvider
 import android.content.ContentValues
 import android.content.Context
+import android.content.Intent
 import android.content.SharedPreferences
 import android.database.Cursor
 import android.net.Uri
+import android.util.Log
 import com.hiennv.flutter_callkit_incoming.FlutterCallkitIncomingPlugin
 import com.sonas.kiosktalk.incoming_ring.IncomingRingBridge
 import org.json.JSONArray
@@ -33,6 +35,7 @@ class TalkRejectProvider : ContentProvider() {
 }
 
 private object CallRejectWatcher {
+    private const val TAG = "TalkReject"
     private val sent = Collections.synchronizedSet(mutableSetOf<String>())
     private var previous = mapOf<String, Pending>()
     private var app: Context? = null
@@ -41,10 +44,21 @@ private object CallRejectWatcher {
         val context = app ?: return@OnSharedPreferenceChangeListener
         val next = read(prefs.getString("ACTIVE_CALLS", "[]"))
         val gone = previous.filter { (id, item) -> !item.accepted && !next.containsKey(id) }
+        val acceptedNow = next.filter { (id, item) -> item.accepted && previous[id]?.accepted != true }
         previous = next
+        if (acceptedNow.isNotEmpty()) {
+            silence()
+            bringCallForward(context)
+        }
         if (gone.isEmpty()) return@OnSharedPreferenceChangeListener
         silence()
-        for (item in gone.values) reject(context, item.merchantNo)
+        for ((id, item) in gone) {
+            if (wasIgnored(context, id, item.merchantNo)) {
+                Log.i(TAG, "skip reject after ignore")
+                continue
+            }
+            reject(context, item.merchantNo)
+        }
     }
 
     fun install(context: Context) {
@@ -61,6 +75,26 @@ private object CallRejectWatcher {
             FlutterCallkitIncomingPlugin.getInstance()?.getCallkitSoundPlayerManager()?.stop()
         } catch (_: Exception) {
         }
+    }
+
+    private fun bringCallForward(context: Context) {
+        val intent = Intent(context, MainActivity::class.java).apply {
+            action = "com.hiennv.flutter_callkit_incoming.ACTION_CALL_ACCEPT"
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_REORDER_TO_FRONT)
+        }
+        try {
+            context.startActivity(intent)
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun wasIgnored(context: Context, id: String, merchantNo: String): Boolean {
+        val prefs = context.getSharedPreferences("kiosk_talk_ignore", Context.MODE_PRIVATE)
+        val ids = prefs.getStringSet("ids", emptySet()) ?: emptySet()
+        if (id.isNotEmpty() && ids.contains(id)) return true
+        val merchants = prefs.getStringSet("merchants", emptySet()) ?: emptySet()
+        if (id.isNotEmpty() && merchants.contains(id)) return true
+        return merchantNo.isNotEmpty() && merchants.contains(merchantNo)
     }
 
     private fun reject(context: Context, merchantNo: String) {
