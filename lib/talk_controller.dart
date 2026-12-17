@@ -739,6 +739,11 @@ class TalkController extends ChangeNotifier {
     media.sendClick(x, y);
   }
 
+  void swipeVideo(double x1, double y1, double x2, double y2, int duration) {
+    if (!remoteControl || phase != CallPhase.inCall) return;
+    media.sendSwipe(x1, y1, x2, y2, duration);
+  }
+
   Future<void> _connect(String number) async {
     media.holdPicture();
     phase = CallPhase.connecting;

@@ -254,6 +254,16 @@ class KvsViewer {
     channel.send(RTCDataChannelMessage(jsonEncode({'type': 'click', 'x': x, 'y': y})));
   }
 
+  void sendSwipe(double x1, double y1, double x2, double y2, int duration) {
+    final channel = _openChannel();
+    if (channel == null) {
+      debugPrint('kvs swipe dropped');
+      return;
+    }
+    final ms = duration.clamp(150, 600);
+    channel.send(RTCDataChannelMessage(jsonEncode({'type': 'swipe', 'x1': x1, 'y1': y1, 'x2': x2, 'y2': y2, 'duration': ms})));
+  }
+
   void _watchChannel(RTCDataChannel channel) {
     channel.onDataChannelState = (state) {
       debugPrint('kvs channel ${channel.label} $state');

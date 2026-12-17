@@ -1148,7 +1148,11 @@ class MorePage extends StatelessWidget {
         children: const [
           _MoreItem(title: '測試環境', body: '這支 App 目前連的是測試環境。'),
           _MoreItem(title: '連線狀態', body: '線上的機台才能撥打。未連線時按鈕會停用。'),
-          _MoreItem(title: '遠端操作', body: '通話中要先按開啟遠端操作，點遠端畫面才會送到機台。'),
+          _MoreItem(title: '遠端操作', body: '通話中要先按開啟遠端操作，點遠端畫面才會送到機台。畫面上下的黑邊點了不會送出。'),
+          _MoreItem(title: '滑動', body: '遠端操作開著時，手指移動一段距離就是滑動，旁邊會出現滑動圖示。放開後圖示消失，這一段才送到機台。距離不夠仍是點一下。'),
+          _MoreItem(title: '忽略和拒接', body: '忽略只關掉這支手機的提醒，機台會繼續響。拒接才會讓機台停下來。'),
+          _MoreItem(title: '通話中', body: '機台正在跟別人通話時，卡片會顯示通話中，可以從卡片掛斷。這支手機不會聽到那通電話。'),
+          _MoreItem(title: '耳機', body: '戴著耳機時，手機就算是靜音，來電也會從耳機出聲。'),
         ],
       ),
     );
@@ -1464,8 +1468,11 @@ class CallPage extends StatelessWidget {
         );
         final picture = _videoRect(content).shift(Offset(edge, edge + topInset));
         final outer = talk.remoteControl ? picture.inflate(border) : picture;
-        return GestureDetector(
-          onTapUp: control ? (details) => _tap(details.localPosition, picture) : null,
+        return _RemotePointer(
+          enabled: control && talk.remoteControl,
+          frame: picture,
+          onTap: talk.tapVideo,
+          onSwipe: talk.swipeVideo,
           child: Stack(
             fit: StackFit.expand,
             children: [
@@ -1504,14 +1511,6 @@ class CallPage extends StatelessWidget {
     final drawnWidth = width * scale;
     final drawnHeight = height * scale;
     return Rect.fromLTWH((size.width - drawnWidth) / 2, (size.height - drawnHeight) / 2, drawnWidth, drawnHeight);
-  }
-
-  void _tap(Offset local, Rect frame) {
-    if (frame.width <= 0 || frame.height <= 0) return;
-    final x = (local.dx - frame.left) / frame.width;
-    final y = (local.dy - frame.top) / frame.height;
-    if (x < 0 || y < 0 || x > 1 || y > 1) return;
-    talk.tapVideo(x, y);
   }
 
   Widget _actions(CallPhase phase) {
@@ -1576,6 +1575,147 @@ class CallPage extends StatelessWidget {
         disabledForegroundColor: Colors.white38,
         fixedSize: const Size(56, 56),
         iconSize: 26,
+      ),
+    );
+  }
+}
+
+class _RemotePointer extends StatefulWidget {
+  const _RemotePointer({required this.enabled, required this.frame, required this.onTap, required this.onSwipe, required this.child});
+
+  final bool enabled;
+  final Rect frame;
+  final void Function(double x, double y) onTap;
+  final void Function(double x1, double y1, double x2, double y2, int duration) onSwipe;
+  final Widget child;
+
+  @override
+  State<_RemotePointer> createState() => _RemotePointerState();
+}
+
+class _RemotePointerState extends State<_RemotePointer> {
+  static const _swipeDistance = 48.0;
+
+  int? _pointer;
+  Offset? _start;
+  Offset? _current;
+  DateTime? _downAt;
+  bool _swipe = false;
+
+  @override
+  void didUpdateWidget(_RemotePointer oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (!widget.enabled) {
+      _pointer = null;
+      _start = null;
+      _downAt = null;
+      _current = null;
+      _swipe = false;
+    }
+  }
+
+  void _down(PointerDownEvent event) {
+    if (!widget.enabled || _pointer != null || !_inside(event.localPosition)) return;
+    _pointer = event.pointer;
+    _start = event.localPosition;
+    _current = event.localPosition;
+    _downAt = DateTime.now();
+    _swipe = false;
+  }
+
+  void _move(PointerMoveEvent event) {
+    final start = _start;
+    if (event.pointer != _pointer || start == null) return;
+    final swipe = _swipe || (event.localPosition - start).distance >= _swipeDistance;
+    if (!swipe) return;
+    setState(() {
+      _current = event.localPosition;
+      _swipe = true;
+    });
+  }
+
+  void _up(PointerUpEvent event) {
+    if (event.pointer != _pointer) return;
+    final start = _start;
+    final swipe = _swipe;
+    final downAt = _downAt;
+    final enabled = widget.enabled;
+    _clear();
+    if (start == null || !enabled) return;
+    if (!swipe) {
+      final point = _unit(event.localPosition);
+      if (point != null) widget.onTap(point.dx, point.dy);
+      return;
+    }
+    final from = _unit(start);
+    final to = _unit(_clamp(event.localPosition));
+    if (from == null || to == null || downAt == null) return;
+    final elapsed = DateTime.now().difference(downAt).inMilliseconds;
+    widget.onSwipe(from.dx, from.dy, to.dx, to.dy, elapsed.clamp(150, 600).toInt());
+  }
+
+  void _cancel(PointerCancelEvent event) {
+    if (event.pointer != _pointer) return;
+    _clear();
+  }
+
+  void _clear() {
+    _pointer = null;
+    _start = null;
+    _downAt = null;
+    final show = _swipe;
+    _current = null;
+    _swipe = false;
+    if (show && mounted) setState(() {});
+  }
+
+  bool _inside(Offset local) => _unit(local) != null;
+
+  Offset? _unit(Offset local) {
+    final frame = widget.frame;
+    if (frame.width <= 0 || frame.height <= 0) return null;
+    final x = (local.dx - frame.left) / frame.width;
+    final y = (local.dy - frame.top) / frame.height;
+    if (x < 0 || y < 0 || x > 1 || y > 1) return null;
+    return Offset(x, y);
+  }
+
+  Offset _clamp(Offset local) {
+    final frame = widget.frame;
+    return Offset(local.dx.clamp(frame.left, frame.right).toDouble(), local.dy.clamp(frame.top, frame.bottom).toDouble());
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    if (!widget.enabled) return widget.child;
+    final current = _current;
+    final top = current == null ? 0.0 : (current.dy - 64 < 8 ? current.dy + 16 : current.dy - 64);
+    return Listener(
+      behavior: HitTestBehavior.opaque,
+      onPointerDown: widget.enabled ? _down : null,
+      onPointerMove: widget.enabled ? _move : null,
+      onPointerUp: widget.enabled ? _up : null,
+      onPointerCancel: widget.enabled ? _cancel : null,
+      child: Stack(
+        fit: StackFit.expand,
+        children: [
+          widget.child,
+          if (_swipe && current != null)
+            Positioned(
+              left: current.dx - 22,
+              top: top,
+              child: const IgnorePointer(
+                child: DecoratedBox(
+                  decoration: BoxDecoration(color: Color(0xF22A2622), shape: BoxShape.circle),
+                  child: SizedBox(
+                    width: 44,
+                    height: 44,
+                    child: Icon(Icons.swipe, color: Color(0xFFC6A15B), size: 26, semanticLabel: '滑動'),
+                  ),
+                ),
+              ),
+            ),
+        ],
       ),
     );
   }
